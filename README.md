@@ -2,6 +2,10 @@
 
 A terminal dashboard (TUI) and CLI for switching between multiple Codex / ChatGPT Plus accounts on macOS — covering **both the Codex desktop app (`ChatGPT.app`) and the `codex` CLI** — while keeping a single shared `~/.codex` directory.
 
+![Codex Switcher dashboard comparing five sample profiles, with the Work profile selected and its five-hour and seven-day quotas shown below](tui.png)
+
+*Demo data only. Main is active, and Work has the most quota remaining.*
+
 Switching replaces the live `auth.json` while keeping the same local configuration and session directory. Account profiles do **not** isolate local conversation history. Use this tool only for accounts that can share the same local data.
 
 ## Protect your credentials
