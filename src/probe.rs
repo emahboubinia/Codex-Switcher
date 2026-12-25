@@ -24,6 +24,67 @@ use crate::store::{usage_error_code, usage_error_text, Store, REAUTH_REQUIRED};
 
 pub const MAX_CONCURRENT_PROBES: usize = 3;
 
+const FIVE_HOUR_MINUTES: i64 = 5 * 60;
+const WEEKLY_MINUTES: i64 = 7 * 24 * 60;
+const WINDOW_SLOTS: [&str; 2] = ["primary", "secondary"];
+
+pub struct UsageWindows<'a> {
+    pub five_hour: Option<&'a Value>,
+    pub weekly: Option<&'a Value>,
+    pub other: Vec<&'a Value>,
+}
+
+/// Classify named windows by duration while retaining every reported limit.
+pub fn usage_windows(usage: &Value) -> UsageWindows<'_> {
+    let windows = WINDOW_SLOTS.map(|key| usage.get(key).filter(|window| window.is_object()));
+    let observed = ["observed_at", "fetched_at", "timestamp"]
+        .into_iter()
+        .find_map(|key| parse_int_or_iso_epoch(usage.get(key)));
+    let standard_window = |minutes, legacy_slot: usize| {
+        windows
+            .into_iter()
+            .flatten()
+            .find(|window| window_minutes(window) == Some(minutes))
+            .or_else(|| {
+                windows[legacy_slot].filter(|window| {
+                    window_duration(window).is_none()
+                        && reset_epoch(window)
+                            .zip(observed)
+                            .is_none_or(|(reset, observed)| {
+                                reset.saturating_sub(observed) <= minutes * 60
+                            })
+                })
+            })
+    };
+    let five_hour = standard_window(FIVE_HOUR_MINUTES, 0);
+    let weekly = standard_window(WEEKLY_MINUTES, 1);
+    let other = windows
+        .into_iter()
+        .flatten()
+        .filter(|window| {
+            ![five_hour, weekly]
+                .into_iter()
+                .flatten()
+                .any(|standard| std::ptr::eq(*window, standard))
+        })
+        .collect();
+    UsageWindows {
+        five_hour,
+        weekly,
+        other,
+    }
+}
+
+/// Format the reported duration of a quota window for display.
+pub fn usage_window_label(window: &Value) -> String {
+    match window_minutes(window) {
+        Some(minutes) if minutes % 1440 == 0 => format!("{}d", minutes / 1440),
+        Some(minutes) if minutes % 60 == 0 => format!("{}h", minutes / 60),
+        Some(minutes) => format!("{minutes}m"),
+        None => "Window".into(),
+    }
+}
+
 fn failed_usage(source: &str, error_code: Option<&str>, raw_detail: Option<&str>) -> Value {
     let mut err_obj = json!({
         "error": raw_detail.unwrap_or("unavailable"),
@@ -43,13 +104,23 @@ fn failed_usage(source: &str, error_code: Option<&str>, raw_detail: Option<&str>
     })
 }
 
-fn parse_optional_i64(val: Option<&Value>) -> Option<i64> {
-    let v = val?;
-    match v {
-        Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
+fn window_duration(window: &Value) -> Option<&Value> {
+    ["window_minutes", "windowDurationMins"]
+        .into_iter()
+        .find_map(|key| window.get(key).filter(|duration| !duration.is_null()))
+}
+
+fn window_minutes(window: &Value) -> Option<i64> {
+    match window_duration(window)? {
+        Value::Number(n) => n.as_i64().or_else(|| {
+            n.as_f64()
+                .filter(|f| f.fract() == 0.0 && *f < i64::MAX as f64)
+                .map(|f| f as i64)
+        }),
         Value::String(s) => s.trim().parse::<i64>().ok(),
         _ => None,
     }
+    .filter(|minutes| *minutes > 0)
 }
 
 fn parse_int_or_iso_epoch(val: Option<&Value>) -> Option<i64> {
@@ -82,9 +153,13 @@ fn parse_int_or_iso_epoch(val: Option<&Value>) -> Option<i64> {
     }
 }
 
+fn reset_epoch(window: &Value) -> Option<i64> {
+    parse_int_or_iso_epoch(window.get("resetsAt").or_else(|| window.get("resets_at")))
+}
+
 fn extract_window(win: Option<&Value>) -> Option<Value> {
-    let obj = win?.as_object()?;
-    let used_val = obj.get("usedPercent").or_else(|| obj.get("used_percent"))?;
+    let win = win?;
+    let used_val = win.get("usedPercent").or_else(|| win.get("used_percent"))?;
     let used_f = match used_val {
         Value::Number(n) => n.as_f64()?,
         Value::String(s) => s.trim().parse::<f64>().ok()?,
@@ -94,40 +169,38 @@ fn extract_window(win: Option<&Value>) -> Option<Value> {
         return None;
     }
     let left = (100.0 - used_f).clamp(0.0, 100.0);
-    let mins = parse_optional_i64(
-        obj.get("windowDurationMins")
-            .or_else(|| obj.get("window_minutes")),
-    );
-    let resets = parse_int_or_iso_epoch(obj.get("resetsAt").or_else(|| obj.get("resets_at")));
     Some(json!({
         "used_percent": used_f,
         "left_percent": left,
-        "window_minutes": mins,
-        "resets_at": resets,
+        "window_minutes": window_minutes(win),
+        "resets_at": reset_epoch(win),
     }))
 }
 
-fn pick_snapshot(rate_resp: &Value) -> Option<Value> {
-    if let Some(by_id) = rate_resp
+fn pick_snapshot(rate_resp: &Value) -> Option<&Value> {
+    let codex = rate_resp
         .get("rateLimitsByLimitId")
-        .and_then(Value::as_object)
-    {
-        if let Some(codex_snap) = by_id.get("codex").filter(|v| v.is_object()) {
-            return Some(codex_snap.clone());
-        }
-        for snap in by_id.values() {
-            if snap.is_object()
-                && (snap.get("primary").is_some_and(|v| !v.is_null())
-                    || snap.get("secondary").is_some_and(|v| !v.is_null()))
-            {
-                return Some(snap.clone());
-            }
-        }
-    }
-    rate_resp
+        .and_then(|by_id| by_id.get("codex"))
+        .filter(|snapshot| snapshot.is_object());
+    let default = rate_resp
         .get("rateLimits")
-        .filter(|v| v.is_object())
-        .cloned()
+        .filter(|snapshot| snapshot.is_object())
+        .filter(|snapshot| {
+            matches!(
+                snapshot.get("limitId").and_then(Value::as_str),
+                None | Some("codex")
+            )
+        });
+    [codex, default]
+        .into_iter()
+        .flatten()
+        .find(|snapshot| {
+            WINDOW_SLOTS
+                .into_iter()
+                .any(|key| extract_window(snapshot.get(key)).is_some())
+        })
+        .or(codex)
+        .or(default)
 }
 
 fn today_tokens(usage_resp: &Value) -> Option<i64> {
@@ -400,14 +473,12 @@ fn run_appserver_probe(
     }
 
     let rate_resp = client.request("account/rateLimits/read", None)?;
+    let fetched_at = Utc::now().timestamp();
     let snap = pick_snapshot(&rate_resp);
-    let primary = snap.as_ref().and_then(|s| extract_window(s.get("primary")));
-    let secondary = snap
-        .as_ref()
-        .and_then(|s| extract_window(s.get("secondary")));
+    let primary = snap.and_then(|s| extract_window(s.get("primary")));
+    let secondary = snap.and_then(|s| extract_window(s.get("secondary")));
     if plan.is_none() {
         plan = snap
-            .as_ref()
             .and_then(|s| s.get("planType").and_then(Value::as_str))
             .filter(|s| !s.is_empty())
             .map(str::to_string);
@@ -427,6 +498,7 @@ fn run_appserver_probe(
         "secondary": secondary,
         "today_tokens": today_tok,
         "error": null,
+        "fetched_at": fetched_at,
         "raw": snap,
     });
     Ok((usage, plan, email))
@@ -654,4 +726,84 @@ pub fn probe_all(
     }
 
     results.lock().map(|m| m.clone()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monthly_quota_is_preserved_outside_standard_windows() {
+        let upstream = json!({
+            "usedPercent": 20,
+            "windowDurationMins": 43200,
+            "resetsAt": 1902500000,
+        });
+        let usage = json!({
+            "primary": extract_window(Some(&upstream)),
+            "secondary": null,
+        });
+        let windows = usage_windows(&usage);
+        assert!(windows.five_hour.is_none());
+        assert!(windows.weekly.is_none());
+        assert_eq!(windows.other, vec![&usage["primary"]]);
+        assert_eq!(usage_window_label(windows.other[0]), "30d");
+        assert_eq!(windows.other[0]["left_percent"], 80.0);
+        assert_eq!(windows.other[0]["resets_at"], 1902500000);
+    }
+
+    #[test]
+    fn cached_standard_windows_use_duration_over_position() {
+        let usage = json!({
+            "primary": {"window_minutes": "10080", "left_percent": 35},
+            "secondary": {"window_minutes": 300, "left_percent": 90},
+        });
+        let windows = usage_windows(&usage);
+        assert_eq!(windows.five_hour, Some(&usage["secondary"]));
+        assert_eq!(windows.weekly, Some(&usage["primary"]));
+        assert!(windows.other.is_empty());
+
+        let legacy = json!({
+            "primary": {"left_percent": 35},
+            "secondary": {"left_percent": 90},
+        });
+        let windows = usage_windows(&legacy);
+        assert_eq!(windows.five_hour, Some(&legacy["primary"]));
+        assert_eq!(windows.weekly, Some(&legacy["secondary"]));
+    }
+
+    #[test]
+    fn missing_duration_with_long_reset_stays_an_unknown_window() {
+        let usage = json!({
+            "fetched_at": 1900000000,
+            "primary": {"left_percent": 25, "resets_at": 1902500000},
+            "secondary": {"left_percent": 70, "resets_at": 1900600000},
+        });
+        let windows = usage_windows(&usage);
+        assert!(windows.five_hour.is_none());
+        assert_eq!(windows.weekly, Some(&usage["secondary"]));
+        assert_eq!(windows.other, vec![&usage["primary"]]);
+        assert_eq!(usage_window_label(windows.other[0]), "Window");
+    }
+
+    #[test]
+    fn base_codex_snapshot_wins_over_model_specific_limits() {
+        let mut response = json!({
+            "rateLimits": {"primary": {"usedPercent": 5, "windowDurationMins": 43200}},
+            "rateLimitsByLimitId": {
+                "other-model": {
+                    "primary": {"usedPercent": 10, "windowDurationMins": 300},
+                },
+                "codex": {"primary": null},
+            },
+        });
+        assert_eq!(pick_snapshot(&response), Some(&response["rateLimits"]));
+
+        response["rateLimitsByLimitId"]["codex"]["secondary"] =
+            json!({"usedPercent": 15, "windowDurationMins": 10080});
+        assert_eq!(
+            pick_snapshot(&response),
+            Some(&response["rateLimitsByLimitId"]["codex"]),
+        );
+    }
 }

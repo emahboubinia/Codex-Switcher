@@ -410,13 +410,13 @@ impl AppState {
             },
             OptionItem {
                 id: "refresh_one",
-                key: "u",
+                key: "r / u",
                 label: "Refresh selected",
                 disabled: !has_row || busy,
             },
             OptionItem {
                 id: "refresh_all",
-                key: "U",
+                key: "R / U",
                 label: "Refresh all visible",
                 disabled: self.visible.is_empty() || busy,
             },
@@ -425,6 +425,12 @@ impl AppState {
                 key: "a",
                 label: "Add account / sign in again",
                 disabled: busy,
+            },
+            OptionItem {
+                id: "delete",
+                key: "Del / x",
+                label: "Remove saved profile…",
+                disabled: self.selected_id().is_none() || busy,
             },
             OptionItem {
                 id: "open_filter",
@@ -479,14 +485,8 @@ impl AppState {
                 disabled: !has_row || busy,
             },
             OptionItem {
-                id: "delete",
-                key: "x",
-                label: "Delete saved profile…",
-                disabled: !has_row || busy,
-            },
-            OptionItem {
                 id: "help",
-                key: "?",
+                key: "F1 / ?",
                 label: "Keyboard help",
                 disabled: false,
             },

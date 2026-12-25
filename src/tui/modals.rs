@@ -12,24 +12,26 @@ use crate::tui::state::{
 };
 
 pub const HELP_TEXT: &str = "\
-↑ / ↓  j / k   Select a profile
-Enter          Switch to selected & reopen ChatGPT.app
-s              Switch without reopening ChatGPT.app
-b              Switch to best available profile
-u              Refresh usage for selected profile
-U (Shift+U)    Refresh usage for all visible profiles
-a              Add or re-login account (isolated login)
-d              Account details & raw limit snapshot
-n              Rename selected profile
-h              Hide / unhide selected profile
-v              Toggle showing hidden profiles
-x              Delete selected profile (with confirmation)
-m              Toggle masking email addresses
-t              Toggle sort (usage / name)
-/              Filter by name, email, or plan
-o              Open command palette (Options)
-?              Show this help
-q              Quit
+↑ / ↓ / j / k   Select a profile
+Home / End      Jump to first or last profile
+Enter           Switch to selected & reopen ChatGPT.app
+s               Switch without reopening ChatGPT.app
+b               Switch to best available profile
+r / u           Refresh usage for selected profile
+R / U           Refresh usage for all visible profiles
+a               Add account or sign in again
+Delete / x      Remove selected saved profile (confirmation)
+Backspace       Remove selected when the account list has focus
+d               Show account details and usage snapshot
+n               Rename selected profile
+h               Hide or unhide selected profile
+v               Toggle showing hidden profiles
+m               Toggle masking email addresses
+t               Sort by usage or name
+/               Find profiles by name, email, or plan
+o               Open Options
+F1 / ?          Show keyboard help
+q               Quit
 
 Safety guarantees:
   • All accounts share one ~/.codex (chats, skills, config).
@@ -77,6 +79,10 @@ pub fn render_modal(modal: &ModalState, area: Rect, frame: &mut Frame) {
                 .title(Span::styled(
                     format!(" {title} "),
                     Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                ))
+                .title_bottom(Span::styled(
+                    " Tab/←→ select · Enter apply · Esc cancel ",
+                    Style::default().fg(MUTED),
                 ));
             let inner = block.inner(box_area);
             frame.render_widget(block, box_area);
@@ -403,7 +409,7 @@ pub fn render_modal(modal: &ModalState, area: Rect, frame: &mut Frame) {
                     Line::from(vec![
                         Span::styled(indicator, Style::default().fg(ACCENT).bg(row_bg)),
                         Span::styled(
-                            format!("{:>5}", item.key),
+                            format!("{:>7}", item.key),
                             Style::default()
                                 .fg(key_fg)
                                 .bg(row_bg)
@@ -418,14 +424,13 @@ pub fn render_modal(modal: &ModalState, area: Rect, frame: &mut Frame) {
                 })
                 .collect();
 
+            let height = inner.height.saturating_sub(2);
+            let scroll = (*selected + 1).saturating_sub(usize::from(height)) as u16;
             frame.render_widget(
-                Paragraph::new(lines).style(Style::default().bg(SURFACE)),
-                Rect::new(
-                    inner.x,
-                    inner.y + 1,
-                    inner.width,
-                    inner.height.saturating_sub(2),
-                ),
+                Paragraph::new(lines)
+                    .style(Style::default().bg(SURFACE))
+                    .scroll((scroll, 0)),
+                Rect::new(inner.x, inner.y + 1, inner.width, height),
             );
         }
     }

@@ -9,8 +9,11 @@ use ratatui::widgets::{
 use ratatui::Frame;
 use serde_json::Value;
 
-use crate::cli::{format_age, format_reset, format_tokens};
+use crate::cli::{
+    format_age, format_reset, format_tokens, format_window_summary, labeled_usage_windows,
+};
 use crate::jwtinfo::mask_email;
+use crate::probe::{usage_window_label, usage_windows};
 use crate::store::{profile_score, usage_error_code, usage_error_text, REAUTH_REQUIRED};
 use crate::tui::modals::render_modal;
 use crate::tui::state::{
@@ -272,32 +275,26 @@ fn render_overview_cards(state: &AppState, area: Rect, frame: &mut Frame) {
                 Style::default().fg(Color::Rgb(227, 179, 65)),
             ))
         } else {
-            let p5 = usage
-                .and_then(|u| u.get("primary"))
-                .and_then(|w| w.get("left_percent"))
-                .and_then(Value::as_f64);
-            let p7 = usage
-                .and_then(|u| u.get("secondary"))
-                .and_then(|w| w.get("left_percent"))
-                .and_then(Value::as_f64);
-            Line::from(vec![
-                Span::styled(" 5h ", Style::default().fg(MUTED)),
-                Span::styled(
-                    p5.map(|v| format!("{v:.0}%"))
+            let windows = usage.map(labeled_usage_windows).unwrap_or_default();
+            let mut spans = Vec::new();
+            if windows.is_empty() {
+                spans.push(Span::styled(" Usage unavailable", Style::default().fg(DIM)));
+            }
+            for (label, window) in windows {
+                let pct = window.get("left_percent").and_then(Value::as_f64);
+                spans.push(Span::styled(
+                    format!(" {label} "),
+                    Style::default().fg(MUTED),
+                ));
+                spans.push(Span::styled(
+                    pct.map(|v| format!("{v:.0}%"))
                         .unwrap_or_else(|| "--".into()),
                     Style::default()
-                        .fg(p5.map(quota_color).unwrap_or(DIM))
+                        .fg(pct.map(quota_color).unwrap_or(DIM))
                         .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("   7d ", Style::default().fg(MUTED)),
-                Span::styled(
-                    p7.map(|v| format!("{v:.0}%"))
-                        .unwrap_or_else(|| "--".into()),
-                    Style::default()
-                        .fg(p7.map(quota_color).unwrap_or(DIM))
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ])
+                ));
+            }
+            Line::from(spans)
         };
         let email = if state.mask_emails {
             mask_email(p.get("email").and_then(Value::as_str))
@@ -546,6 +543,20 @@ fn render_table(state: &mut AppState, area: Rect, frame: &mut Frame) {
     };
     let quota_col_w: u16 = (bar_w + 5) as u16;
     let status_w: u16 = if w >= 60 { 14 } else { 9 };
+    let account_width = w.saturating_sub(
+        2 * quota_col_w
+            + status_w
+            + if full { 14 } else { 0 }
+            + if resets { 14 } else { 0 }
+            + if full {
+                7
+            } else if resets {
+                5
+            } else {
+                3
+            }
+            + 1,
+    ) as usize;
 
     let mut header_cells = vec![Cell::from("  ACCOUNT")];
     let mut constraints = vec![Constraint::Min(14)];
@@ -615,13 +626,42 @@ fn render_table(state: &mut AppState, area: Rect, frame: &mut Frame) {
             };
 
             let name = p.get("name").and_then(Value::as_str).unwrap_or("");
+            let other = clean_usage
+                .map(usage_windows)
+                .map(|w| w.other)
+                .unwrap_or_default();
+            let mut extra = other
+                .iter()
+                .map(|window| format_window_summary(window))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if !extra.is_empty() && extra.chars().count() + 6 > account_width {
+                extra = other
+                    .iter()
+                    .map(|window| {
+                        let pct = window
+                            .get("left_percent")
+                            .and_then(Value::as_f64)
+                            .map(|v| format!("{v:.0}%"))
+                            .unwrap_or_else(|| "--".to_string());
+                        format!("{} {pct}", usage_window_label(window))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                extra = truncate_chars(&extra, account_width.saturating_sub(6));
+            }
+            let name_width = if extra.is_empty() {
+                20
+            } else {
+                20.min(account_width.saturating_sub(extra.chars().count() + 3))
+            };
             let mut acct_spans = vec![
                 Span::styled(
                     format!("{icon} "),
                     Style::default().fg(icon_color).bg(row_bg),
                 ),
                 Span::styled(
-                    truncate_chars(name, 20),
+                    truncate_chars(name, name_width),
                     Style::default()
                         .fg(if is_active { GREEN } else { TEXT })
                         .bg(row_bg)
@@ -632,6 +672,12 @@ fn render_table(state: &mut AppState, area: Rect, frame: &mut Frame) {
                         }),
                 ),
             ];
+            if !extra.is_empty() {
+                acct_spans.push(Span::styled(
+                    format!(" {extra}"),
+                    Style::default().fg(ACCENT).bg(row_bg),
+                ));
+            }
             if is_hidden {
                 acct_spans.push(Span::styled(" [h]", Style::default().fg(DIM).bg(row_bg)));
             }
@@ -675,12 +721,9 @@ fn render_table(state: &mut AppState, area: Rect, frame: &mut Frame) {
                 )));
             }
 
-            let p_win = clean_usage
-                .and_then(|u| u.get("primary"))
-                .filter(|v| v.is_object());
-            let s_win = clean_usage
-                .and_then(|u| u.get("secondary"))
-                .filter(|v| v.is_object());
+            let windows = clean_usage.map(usage_windows);
+            let p_win = windows.as_ref().and_then(|w| w.five_hour);
+            let s_win = windows.as_ref().and_then(|w| w.weekly);
             let p_pct = p_win
                 .and_then(|x| x.get("left_percent"))
                 .and_then(Value::as_f64);
@@ -906,30 +949,6 @@ fn render_inspector(state: &AppState, area: Rect, frame: &mut Frame) {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
 
-    let p_win = usage
-        .and_then(|u| u.get("primary"))
-        .filter(|v| v.is_object());
-    let s_win = usage
-        .and_then(|u| u.get("secondary"))
-        .filter(|v| v.is_object());
-    let p_pct = p_win
-        .and_then(|w| w.get("left_percent"))
-        .and_then(Value::as_f64);
-    let s_pct = s_win
-        .and_then(|w| w.get("left_percent"))
-        .and_then(Value::as_f64);
-    let p_rst = format_reset(
-        p_win
-            .and_then(|w| w.get("resets_at"))
-            .and_then(Value::as_i64),
-        Some(now_secs),
-    );
-    let s_rst = format_reset(
-        s_win
-            .and_then(|w| w.get("resets_at"))
-            .and_then(Value::as_i64),
-        Some(now_secs),
-    );
     let today = format_tokens(
         usage
             .and_then(|u| u.get("today_tokens"))
@@ -940,40 +959,37 @@ fn render_inspector(state: &AppState, area: Rect, frame: &mut Frame) {
         .and_then(Value::as_str)
         .unwrap_or("--");
 
-    let mut l1 = vec![Span::styled(" 5h Window  ", Style::default().fg(MUTED))];
-    l1.extend(bar_spans(p_pct, wide_bar, SURFACE));
-    if let Some(v) = p_pct {
-        l1.push(Span::styled(
-            format!(" left  ({:.0}% used)", (100.0 - v).clamp(0.0, 100.0)),
-            Style::default().fg(DIM),
+    let mut lines = Vec::new();
+    for (label, window) in usage.map(labeled_usage_windows).unwrap_or_default() {
+        let pct = window.get("left_percent").and_then(Value::as_f64);
+        let reset = format_reset(
+            window.get("resets_at").and_then(Value::as_i64),
+            Some(now_secs),
+        );
+        let heading = if label == "Window" {
+            " Window  ".to_string()
+        } else {
+            format!(" {label} Window  ")
+        };
+        let mut spans = vec![Span::styled(heading, Style::default().fg(MUTED))];
+        spans.extend(bar_spans(pct, wide_bar, SURFACE));
+        if let Some(v) = pct {
+            spans.push(Span::styled(
+                format!(" left  ({:.0}% used)", (100.0 - v).clamp(0.0, 100.0)),
+                Style::default().fg(DIM),
+            ));
+        }
+        spans.push(Span::styled(
+            format!("  resets {reset}"),
+            Style::default().fg(MUTED),
         ));
+        lines.push(Line::from(spans));
     }
-    l1.push(Span::styled(
-        format!("  resets {p_rst}"),
-        Style::default().fg(MUTED),
-    ));
-
-    let mut l2 = vec![Span::styled(" 7d Window  ", Style::default().fg(MUTED))];
-    l2.extend(bar_spans(s_pct, wide_bar, SURFACE));
-    if let Some(v) = s_pct {
-        l2.push(Span::styled(
-            format!(" left  ({:.0}% used)", (100.0 - v).clamp(0.0, 100.0)),
-            Style::default().fg(DIM),
-        ));
-    }
-    l2.push(Span::styled(
-        format!("  resets {s_rst}"),
-        Style::default().fg(MUTED),
-    ));
-
-    let l3 = Line::from(Span::styled(
+    lines.push(Line::from(Span::styled(
         format!(" {email}  ·  ID {acct_id}  ·  Today {today}  ·  {source}  ·  {last_probe}"),
         Style::default().fg(MUTED),
-    ));
-    frame.render_widget(
-        Paragraph::new(vec![Line::from(l1), Line::from(l2), l3]),
-        inner,
-    );
+    )));
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_footer(state: &mut AppState, area: Rect, frame: &mut Frame) {
@@ -983,14 +999,15 @@ fn render_footer(state: &mut AppState, area: Rect, frame: &mut Frame) {
     let items: &[(&str, &str, &str)] = &[
         ("o", "Options", "options"),
         ("Enter", "Switch", "switch_open"),
-        ("b", "Best", "best"),
-        ("u", "Refresh", "refresh_one"),
-        ("U", "All", "refresh_all"),
         ("a", "Add", "add_account"),
+        ("x", "Remove", "delete"),
+        ("r", "Refresh", "refresh_one"),
         ("/", "Find", "open_filter"),
+        ("?", "Help", "help"),
+        ("R", "All", "refresh_all"),
         ("t", "Sort", "sort"),
         ("d", "Details", "details"),
-        ("?", "Help", "help"),
+        ("b", "Best", "best"),
         ("q", "Quit", "quit"),
     ];
 

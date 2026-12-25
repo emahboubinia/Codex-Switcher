@@ -271,7 +271,19 @@ impl Store {
         self.locks_dir.join(format!("{profile_id}.lock"))
     }
 
+    fn validate_profile_id(id: &str) -> Result<(), String> {
+        if std::path::Path::new(id)
+            .file_name()
+            .and_then(|name| name.to_str())
+            != Some(id)
+        {
+            return Err("Invalid profile ID".into());
+        }
+        Ok(())
+    }
+
     pub fn profile_lock(&self, profile_id: &str) -> Result<FileLock, String> {
+        Self::validate_profile_id(profile_id)?;
         FileLock::acquire(&self.profile_lock_path(profile_id)).map_err(|e| e.to_string())
     }
 
@@ -757,9 +769,23 @@ impl Store {
     }
 
     pub fn delete(&self, selector: &str) -> Result<Value, String> {
-        let mut state = self.load(true)?;
+        let state = self.load(true)?;
         let idx = Self::find_index_in_state(&state, selector)
             .ok_or_else(|| format!("Profile not found: {selector}"))?;
+        self.delete_at(state, idx)
+    }
+
+    /// A confirmed ID must never fall back to a different profile's name or index.
+    pub fn delete_by_id(&self, id: &str) -> Result<Value, String> {
+        let state = self.load(true)?;
+        let idx = state["profiles"]
+            .as_array()
+            .and_then(|profiles| profiles.iter().position(|p| p["id"].as_str() == Some(id)))
+            .ok_or_else(|| format!("Profile not found: {id}"))?;
+        self.delete_at(state, idx)
+    }
+
+    fn delete_at(&self, mut state: Value, idx: usize) -> Result<Value, String> {
         let removed = state["profiles"]
             .as_array_mut()
             .ok_or_else(|| "Corrupted profiles list".to_string())?
@@ -769,6 +795,7 @@ impl Store {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        Self::validate_profile_id(&pid)?;
         if state.get("active_id").and_then(Value::as_str) == Some(pid.as_str()) {
             state["active_id"] = Value::Null;
         }

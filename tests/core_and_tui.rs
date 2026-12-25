@@ -767,3 +767,75 @@ fn rollout_reader_picks_newest_observed_at_and_sync_respects_guards() {
     store.save(&state).unwrap();
     assert!(!sync_active_local_usage(&store));
 }
+
+#[test]
+fn monthly_quota_is_labeled_outside_standard_reset_columns() {
+    let tmp = tempfile::tempdir().unwrap();
+    let live = tmp.path().join("live");
+    let sw = tmp.path().join("sw");
+    fs::create_dir_all(&live).unwrap();
+    let store = Store::new(Some(sw.clone()), Some(live.clone()));
+    let (profile, _) = store
+        .import_auth(
+            &make_auth("sample@example.com", "acct-month", "plus", "synthetic"),
+            Some("Monthly"),
+            false,
+        )
+        .unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    store.update_usage(profile["id"].as_str().unwrap(), json!({
+        "source": "live",
+        "primary": {"window_minutes": 43200, "left_percent": 100, "resets_at": now + 30 * 86400 - 60},
+        "secondary": null
+    }), None, None).unwrap();
+    let mut state = AppState::new(store, None);
+    let mut term = Terminal::new(TestBackend::new(160, 32)).unwrap();
+    term.draw(|f| render_frame(&mut state, f)).unwrap();
+    let dashboard = buffer_text(&term);
+    let output = Command::new(env!("CARGO_BIN_EXE_codex-switch"))
+        .arg("list")
+        .env("CODEX_HOME", live)
+        .env("CODEX_SWITCHER_HOME", sw)
+        .env("CODEX_SWITCHER_FAKE_PROCS", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let list = String::from_utf8(output.stdout).unwrap();
+    for text in [&dashboard, &list] {
+        let header = text.lines().find(|l| l.contains("5H LEFT")).unwrap();
+        let row = text
+            .lines()
+            .find(|l| l.contains("Monthly") && l.contains("29d 23h"))
+            .expect(text);
+        let start = header.split("5H LEFT").next().unwrap().chars().count();
+        let end = header.split("STATUS").next().unwrap().chars().count();
+        let standard: String = row.chars().skip(start).take(end - start).collect();
+        assert!(
+            !standard.contains("29d") && !standard.contains("100%"),
+            "{row}"
+        );
+        assert!(row.contains("30d") && row.contains("100%"), "{row}");
+    }
+    assert!(dashboard.contains("30d Window"), "{dashboard}");
+}
+
+#[test]
+fn removal_does_not_follow_a_stale_id_or_an_invalid_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::new(Some(tmp.path().join("sw")), Some(tmp.path().join("live")));
+    let (profile, _) = store
+        .import_auth(
+            &make_auth("sample@example.com", "acct-test", "plus", "synthetic"),
+            Some("stale-id"),
+            false,
+        )
+        .unwrap();
+    assert!(store.delete_by_id("stale-id").is_err());
+    assert!(store.get_profile(profile["id"].as_str().unwrap()).is_some());
+    for id in ["", ".", "..", "../other", "/tmp/other", "sub/folder"] {
+        assert!(store.profile_lock(id).is_err());
+    }
+}

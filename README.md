@@ -61,18 +61,26 @@ cargo run --locked --release
 | `b` | Switch to the best available profile (asks confirmation) |
 | `a` | Add or re-login an account (suspends TUI while official `codex login` runs) |
 | `d` | Show account details & raw limit snapshot (never shows tokens) |
-| `u` | Refresh usage for selected profile |
-| `Shift+U` | Refresh usage for all visible profiles |
+| `r` or `u` | Refresh usage for selected profile |
+| `Shift+R` or `Shift+U` | Refresh usage for all visible profiles |
 | `n` | Rename selected profile |
 | `h` | Hide / unhide selected profile |
 | `v` | Toggle displaying hidden profiles |
-| `x` | Delete selected profile from vault (asks confirmation; live login untouched) |
+| `Delete`, `Backspace` or `x` | Remove the selected saved profile when the account list has focus |
 | `m` | Toggle masking email addresses |
 | `/` | Filter profiles by name, email, or plan (`Enter` returns to the table, `Esc` clears) |
-| `?` | Help |
+| `F1` or `?` | Help |
 | `q` | Quit |
 
-The `ratatui` dashboard includes a live header bar with `ChatGPT` / `Codex` status pills and animated spinners, a 3-card overview strip (*Active Account*, *Best Available*, *Fleet Health*), a rounded accounts table with plan pills and smooth quota bars, a live selected-account inspector panel, and a clickable keycap footer. Switch and delete confirmations default to **Cancel** (use `Tab` or arrow keys, then `Enter` to proceed).
+The `ratatui` dashboard includes a live header bar with `ChatGPT` / `Codex` status pills and animated spinners, a 3-card overview strip (*Active Account*, *Best Available*, *Fleet Health*), a rounded accounts table with plan pills and smooth quota bars, a live selected-account inspector panel, and a clickable keycap footer.
+
+### Remove a saved profile
+
+Select the account and click **Remove** in the footer or press `x`. The dialog starts on **Cancel**. Use `Tab` or an arrow key to select **Remove**, then press `Enter`. Press `Esc` to go back. Removing the saved login and its cached usage leaves your live Codex login and existing backups in place.
+
+### Read quota resets
+
+The **5H** and **7D** columns show the remaining quota and reset time for each reported window. A dash pair (`--`) means the value is unavailable. Other durations appear beside the account name. For example, `30d 100% ↻ 29d 23h` means the account has its full 30-day allowance left and the next reset is in 29 days and 23 hours. Press `d` for details.
 
 ## Recover a failed refresh
 
@@ -85,7 +93,7 @@ codex-switch refresh main
 
 If the affected account is the active login, run `codex login` for that account, then `codex-switch import-current` and refresh again. Switching to a profile flagged for sign-in is blocked until a fresh login is imported or a live refresh succeeds.
 
-Batch refresh prints each result and exits with status 1 if any profile fails. A local usage snapshot is not a live sign-in check. In the dashboard, Shift+U and automatic refresh respect both search and hidden-profile settings.
+Batch refresh prints each result and exits with status 1 if any profile fails. A local usage snapshot is not a live sign-in check. In the dashboard, Shift+R, Shift+U and automatic refresh respect both search and hidden-profile settings.
 
 ## Tests
 

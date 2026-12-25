@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::doctor::{checks_exit_code, format_checks, run_doctor};
 use crate::jwtinfo::{extract_account_meta, mask_email};
 use crate::login::add_account;
-use crate::probe::probe_all;
+use crate::probe::{probe_all, usage_window_label, usage_windows};
 use crate::procs;
 use crate::store::{
     profile_score, profile_sort_key, usage_error_code, usage_error_text, Store, REAUTH_REQUIRED,
@@ -205,6 +205,35 @@ pub fn format_bar_plain(window: Option<&Value>, width: usize) -> String {
     format!("{}{} {:3.0}%", "▰".repeat(filled), "▱".repeat(empty), pct)
 }
 
+pub fn labeled_usage_windows(usage: &Value) -> Vec<(String, &Value)> {
+    let windows = usage_windows(usage);
+    let mut labeled = Vec::new();
+    if let Some(window) = windows.five_hour {
+        labeled.push(("5h".to_string(), window));
+    }
+    if let Some(window) = windows.weekly {
+        labeled.push(("7d".to_string(), window));
+    }
+    labeled.extend(
+        windows
+            .other
+            .into_iter()
+            .map(|window| (usage_window_label(window), window)),
+    );
+    labeled
+}
+
+pub fn format_window_summary(window: &Value) -> String {
+    let label = usage_window_label(window);
+    let percent = window
+        .get("left_percent")
+        .and_then(Value::as_f64)
+        .map(|v| format!("{v:.0}%"))
+        .unwrap_or_else(|| "--".to_string());
+    let reset = format_reset(window.get("resets_at").and_then(Value::as_i64), None);
+    format!("{label} {percent} ↻ {reset}")
+}
+
 pub fn public_profile(p: &Value, active_id: Option<&str>) -> Value {
     let usage = p.get("last_usage").filter(|v| v.is_object());
     let clean_usage = usage.map(|u| {
@@ -326,12 +355,9 @@ fn cmd_list(store: &Store, json_out: bool, all: bool, unmask: bool) -> i32 {
         let usage = p.get("last_usage").filter(|v| v.is_object());
         let error = usage.and_then(usage_error_text);
         let clean_usage = if error.is_some() { None } else { usage };
-        let p_win = clean_usage
-            .and_then(|u| u.get("primary"))
-            .filter(|v| v.is_object());
-        let s_win = clean_usage
-            .and_then(|u| u.get("secondary"))
-            .filter(|v| v.is_object());
+        let windows = clean_usage.map(usage_windows);
+        let p_win = windows.as_ref().and_then(|w| w.five_hour);
+        let s_win = windows.as_ref().and_then(|w| w.weekly);
         let today = clean_usage
             .and_then(|u| u.get("today_tokens"))
             .and_then(Value::as_i64);
@@ -349,6 +375,21 @@ fn cmd_list(store: &Store, json_out: bool, all: bool, unmask: bool) -> i32 {
             } else {
                 format!("{status} ({err})")
             };
+        }
+        if let Some(windows) = windows.as_ref() {
+            let extra = windows
+                .other
+                .iter()
+                .map(|window| format_window_summary(window))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if !extra.is_empty() {
+                status = if status.is_empty() {
+                    extra
+                } else {
+                    format!("{extra} · {status}")
+                };
+            }
         }
         let plan = p
             .get("plan")
@@ -559,17 +600,18 @@ fn cmd_refresh(store: &Store, selector: Option<&str>, all: bool) -> i32 {
             }
             println!("{name}: {msg}");
         } else {
-            let p_win = usage.get("primary").filter(|v| v.is_object());
-            let s_win = usage.get("secondary").filter(|v| v.is_object());
             let today = usage.get("today_tokens").and_then(Value::as_i64);
             let source = usage
                 .get("source")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
+            let limits = labeled_usage_windows(usage)
+                .into_iter()
+                .map(|(label, window)| format!("{label}={}", format_bar_plain(Some(window), 10)))
+                .collect::<Vec<_>>()
+                .join("  ");
             println!(
-                "{name}: 5h={}  7d={}  today={}  source={source}",
-                format_bar_plain(p_win, 10),
-                format_bar_plain(s_win, 10),
+                "{name}: {limits}  today={}  source={source}",
                 format_tokens(today)
             );
         }
@@ -654,7 +696,7 @@ fn cmd_remove(store: &Store, selector: &str, yes: bool) -> i32 {
     }
     let res = store
         .profile_lock(&pid)
-        .and_then(|_pl| store.lock().and_then(|_sl| store.delete(&pid)));
+        .and_then(|_pl| store.lock().and_then(|_sl| store.delete_by_id(&pid)));
     match res {
         Ok(_) => {
             println!("Deleted '{name}'");

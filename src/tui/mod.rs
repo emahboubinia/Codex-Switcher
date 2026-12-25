@@ -21,7 +21,9 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use serde_json::Value;
 
-use crate::cli::{format_bar_plain, format_reset, format_tokens, MIN_AUTO_REFRESH_MINS};
+use crate::cli::{
+    format_bar_plain, format_reset, format_tokens, labeled_usage_windows, MIN_AUTO_REFRESH_MINS,
+};
 use crate::jwtinfo::mask_email;
 use crate::login::add_account;
 use crate::probe::{probe_all, probe_profile};
@@ -180,26 +182,15 @@ fn open_details_modal(state: &mut AppState) {
     let mut raw_str = "none".to_string();
     if let Some(u) = usage {
         if err_code.is_none() {
-            let p_win = u.get("primary").filter(|v| v.is_object());
-            let s_win = u.get("secondary").filter(|v| v.is_object());
-            let p_rst = format_reset(
-                p_win
-                    .and_then(|w| w.get("resets_at"))
-                    .and_then(Value::as_i64),
-                None,
-            );
-            let s_rst = format_reset(
-                s_win
-                    .and_then(|w| w.get("resets_at"))
-                    .and_then(Value::as_i64),
-                None,
-            );
+            for (label, window) in labeled_usage_windows(u) {
+                let reset = format_reset(window.get("resets_at").and_then(Value::as_i64), None);
+                quota_lines.push_str(&format!(
+                    "{label:<3} left:    {}  (resets {reset})\n",
+                    format_bar_plain(Some(window), 10),
+                ));
+            }
             let today = format_tokens(u.get("today_tokens").and_then(Value::as_i64));
-            quota_lines = format!(
-                "5h left:    {}  (resets {p_rst})\n7d left:    {}  (resets {s_rst})\nToday:      {today}\n",
-                format_bar_plain(p_win, 10),
-                format_bar_plain(s_win, 10),
-            );
+            quota_lines.push_str(&format!("Today:      {today}\n"));
             if let Some(raw) = u.get("raw").filter(|v| !v.is_null()) {
                 if let Ok(pretty) = serde_json::to_string_pretty(raw) {
                     raw_str = pretty;
@@ -410,24 +401,23 @@ fn dispatch_action(
             if state.is_busy() {
                 return;
             }
-            if let Some(p) = state.selected_profile() {
-                let pid = p
-                    .get("id")
+            if let Some(pid) = state.selected_id() {
+                let name = state
+                    .selected_profile()
+                    .and_then(|p| p.get("name"))
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let name = p.get("name").and_then(Value::as_str).unwrap_or(&pid);
+                    .unwrap_or(pid);
                 let body = format!(
-                    "Delete profile {name} from ~/.codex-switcher?\n\n\
-                     This removes only the saved copy in the vault. Your live \
-                     ~/.codex/auth.json and chat history are untouched."
+                    "Remove '{name}' from the switcher vault?\n\n\
+                     This deletes its saved login and cached usage. \
+                     Codex uses a separate live login."
                 );
                 state.modal = Some(ModalState::Confirm {
                     kind: ConfirmKind::Delete,
-                    profile_id: pid,
-                    title: "Delete Profile".to_string(),
+                    profile_id: pid.to_string(),
+                    title: "Remove Saved Profile".to_string(),
                     body,
-                    confirm_label: "Delete".to_string(),
+                    confirm_label: "Remove".to_string(),
                     focus_confirm: false,
                 });
             }
@@ -531,7 +521,7 @@ fn handle_modal_key(
                                 state
                                     .store
                                     .lock()
-                                    .and_then(|_sl| state.store.delete(profile_id))
+                                    .and_then(|_sl| state.store.delete_by_id(profile_id))
                             });
                             match res {
                                 Ok(deleted) => {
@@ -540,7 +530,7 @@ fn handle_modal_key(
                                         .and_then(Value::as_str)
                                         .unwrap_or(profile_id);
                                     state.push_toast(
-                                        format!("Deleted '{name}'."),
+                                        format!("Removed '{name}'."),
                                         ToastKind::Info,
                                         3,
                                     );
@@ -725,15 +715,17 @@ fn handle_key(
         KeyCode::Char('b') => dispatch_action(state, "best", tx, terminal),
         KeyCode::Char('a') => dispatch_action(state, "add_account", tx, terminal),
         KeyCode::Char('d') => dispatch_action(state, "details", tx, terminal),
-        KeyCode::Char('u') => dispatch_action(state, "refresh_one", tx, terminal),
-        KeyCode::Char('U') => dispatch_action(state, "refresh_all", tx, terminal),
+        KeyCode::Char('r' | 'u') => dispatch_action(state, "refresh_one", tx, terminal),
+        KeyCode::Char('R' | 'U') => dispatch_action(state, "refresh_all", tx, terminal),
         KeyCode::Char('n') => dispatch_action(state, "rename", tx, terminal),
         KeyCode::Char('h') => dispatch_action(state, "toggle_hide", tx, terminal),
         KeyCode::Char('v') => dispatch_action(state, "toggle_show_hidden", tx, terminal),
-        KeyCode::Char('x') => dispatch_action(state, "delete", tx, terminal),
+        KeyCode::Delete | KeyCode::Backspace | KeyCode::Char('x') => {
+            dispatch_action(state, "delete", tx, terminal)
+        }
         KeyCode::Char('m') => dispatch_action(state, "toggle_mask", tx, terminal),
         KeyCode::Char('/') => dispatch_action(state, "open_filter", tx, terminal),
-        KeyCode::Char('?') => dispatch_action(state, "help", tx, terminal),
+        KeyCode::F(1) | KeyCode::Char('?') => dispatch_action(state, "help", tx, terminal),
         KeyCode::Char('q') => dispatch_action(state, "quit", tx, terminal),
         _ => {}
     }
@@ -932,4 +924,138 @@ pub fn run_tui(store: Store, auto_refresh_mins: Option<u64>) -> io::Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+    use ratatui::{TerminalOptions, Viewport};
+    use std::fs;
+    use std::path::Path;
+
+    const TEST_AUTH: &[u8] = br#"{"tokens":{"account_id":"test-account"}}"#;
+
+    fn temporary_store(home: &Path) -> Store {
+        let live = home.join("live");
+        fs::create_dir(&live).unwrap();
+        Store::new(Some(home.join("vault")), Some(live))
+    }
+
+    fn input_terminal() -> Terminal<CrosstermBackend<io::Stdout>> {
+        Terminal::with_options(
+            CrosstermBackend::new(io::stdout()),
+            TerminalOptions {
+                viewport: Viewport::Fixed(Rect::new(0, 0, 80, 24)),
+            },
+        )
+        .unwrap()
+    }
+
+    fn press(state: &mut AppState, code: KeyCode) {
+        let (tx, _rx) = mpsc::channel();
+        handle_key(
+            state,
+            KeyEvent::new(code, KeyModifiers::NONE),
+            &tx,
+            &mut input_terminal(),
+        );
+    }
+
+    #[test]
+    fn remove_shortcuts_default_to_cancel_and_respect_filter_focus() {
+        let home = tempfile::tempdir().unwrap();
+        let store = temporary_store(home.path());
+        let (profile, _) = store.import_auth(TEST_AUTH, Some("Main"), false).unwrap();
+        let id = profile["id"].as_str().unwrap();
+        let mut state = AppState::new(store.clone(), None);
+
+        for key in [KeyCode::Delete, KeyCode::Backspace, KeyCode::Char('x')] {
+            press(&mut state, key);
+            assert!(matches!(
+                &state.modal,
+                Some(ModalState::Confirm {
+                    kind: ConfirmKind::Delete,
+                    profile_id,
+                    focus_confirm: false,
+                    ..
+                }) if profile_id == id
+            ));
+            press(&mut state, KeyCode::Enter);
+            assert!(state.modal.is_none());
+            assert!(store.get_profile(id).is_some());
+        }
+
+        press(&mut state, KeyCode::Char('/'));
+        press(&mut state, KeyCode::Char('m'));
+        press(&mut state, KeyCode::Backspace);
+        press(&mut state, KeyCode::Delete);
+        assert!(state.filter_text.is_empty());
+        assert!(state.filter_open);
+        assert!(state.modal.is_none());
+    }
+
+    #[test]
+    fn remove_footer_opens_confirmation_and_removes_only_the_saved_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let store = temporary_store(home.path());
+        let (profile, _) = store.import_auth(TEST_AUTH, Some("Main"), true).unwrap();
+        let id = profile["id"].as_str().unwrap();
+        fs::write(store.live_auth_path(), TEST_AUTH).unwrap();
+        let history = store.live_codex_home.join("history.jsonl");
+        fs::write(&history, b"test history").unwrap();
+        let mut state = AppState::new(store.clone(), None);
+        let mut display = Terminal::new(TestBackend::new(58, 20)).unwrap();
+        display
+            .draw(|frame| render_frame(&mut state, frame))
+            .unwrap();
+        let hit = state
+            .footer_hitboxes
+            .iter()
+            .find(|hit| hit.action == "delete")
+            .unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: hit.rect.x,
+            row: hit.rect.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        handle_mouse(&mut state, click, &tx, &mut input_terminal());
+        assert!(store.auth_path(id).exists());
+        press(&mut state, KeyCode::Tab);
+        press(&mut state, KeyCode::Enter);
+
+        assert!(state.visible.is_empty());
+        assert!(!store.auth_path(id).exists());
+        assert_eq!(fs::read(store.live_auth_path()).unwrap(), TEST_AUTH);
+        assert_eq!(fs::read(history).unwrap(), b"test history");
+    }
+
+    #[test]
+    fn stale_remove_confirmation_preserves_a_profile_with_the_matching_name() {
+        let home = tempfile::tempdir().unwrap();
+        let store = temporary_store(home.path());
+        let (profile, _) = store.import_auth(TEST_AUTH, Some("Main"), false).unwrap();
+        let id = profile["id"].as_str().unwrap();
+        let mut state = AppState::new(store.clone(), None);
+        press(&mut state, KeyCode::Delete);
+
+        store.delete_by_id(id).unwrap();
+        let (other, _) = store
+            .import_auth(
+                br#"{"tokens":{"account_id":"other-test-account"}}"#,
+                Some(id),
+                false,
+            )
+            .unwrap();
+        let other_id = other["id"].as_str().unwrap();
+        press(&mut state, KeyCode::Tab);
+        press(&mut state, KeyCode::Enter);
+
+        assert!(store.auth_path(other_id).exists());
+        assert_eq!(state.selected_id(), Some(other_id));
+        assert_eq!(state.toast.unwrap().kind, ToastKind::Error);
+    }
 }
